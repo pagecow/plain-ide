@@ -1,0 +1,11 @@
+# Scratch / dev-only
+tmp/
+MEMORY.md
+AGENTS.md
+
+# Release artifacts are built into tmp/release and uploaded to GitHub Releases
+*.aip
+*.zip
+
+# OS noise
+.DS_Store

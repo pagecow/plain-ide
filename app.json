@@ -1,0 +1,12 @@
+{
+  "id": "com.tjmccarty.plain-ide",
+  "name": "Plain IDE",
+  "version": "1.0.0",
+  "description": "A read-only, VS Code-style project browser: open a folder, explore the file tree, and read the code with syntax highlighting. No editing, no extensions, no AI.",
+  "icon": "icon.svg",
+  "entry": "index.html",
+  "capabilities": ["fileAccess", "clipboardWrite"],
+  "scopedDataKeys": ["plain-ide.state"],
+  "dataStoreRequests": [],
+  "toolsStoreRequests": []
+}
