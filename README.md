@@ -43,7 +43,7 @@ Plain IDE is a real editor now — not just a reader — while keeping its origi
 
 ## Install
 
-1. Download `plain-ide-v1.0.0.aip` from the [latest release](../../releases/latest).
+1. Download `plain-ide-v1.0.1.aip` from the [latest release](../../releases/latest).
 2. Drop it onto the **Apps** window in ChatOSS (or any `.aip` accept target).
 3. Find **Plain IDE** in your dock.
 
