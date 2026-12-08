@@ -52,6 +52,55 @@
     for (var i = 0; i < s.length; i++) if (s.charCodeAt(i) === 10) c++;
     return c;
   }
+  function lineColAt(text, pos) {
+    var line = 1, col = 1;
+    var end = Math.max(0, Math.min(pos, text.length));
+    for (var i = 0; i < end; i++) {
+      if (text.charCodeAt(i) === 10) { line++; col = 1; }
+      else col++;
+    }
+    return { line: line, col: col };
+  }
+  function offsetAt(text, line, col) {
+    var at = 0, cur = 1;
+    while (cur < line) {
+      var nl = text.indexOf('\n', at);
+      if (nl < 0) return text.length;
+      at = nl + 1;
+      cur++;
+    }
+    return Math.min(text.length, at + Math.max(0, col - 1));
+  }
+  function globToRegExp(glob) {
+    var g = String(glob || '').trim();
+    if (!g) return null;
+    var out = '';
+    for (var i = 0; i < g.length; i++) {
+      var c = g.charAt(i);
+      if (c === '*') {
+        if (g.charAt(i + 1) === '*') {
+          if (g.charAt(i + 2) === '/') { out += '(?:.*/)?'; i += 2; }
+          else { out += '.*'; i++; }
+        } else out += '[^/]*';
+      } else if (c === '?') out += '[^/]';
+      else if ('\\^$.|+()[]{}'.indexOf(c) >= 0) out += '\\' + c;
+      else out += c;
+    }
+    return new RegExp('^' + out + '$', 'i');
+  }
+  function escapeRegExp(s) { return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+  function matchesInclude(path, pattern) {
+    var pats = String(pattern || '').split(',').map(function (p) { return p.trim(); }).filter(Boolean);
+    if (!pats.length) return true;
+    var rel = relPath(path).replace(/\\/g, '/');
+    var name = baseName(path);
+    return pats.some(function (p) {
+      var rx = globToRegExp(p);
+      if (!rx) return true;
+      if (p.indexOf('/') < 0) return rx.test(name);
+      return rx.test(rel) || rx.test(rel.replace(/^.*?\//, ''));
+    });
+  }
   function toast(msg, kind) {
     var host = $('toasts');
     if (!host) return;
@@ -76,6 +125,9 @@
   var IMG_EXT = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', bmp: 'image/bmp', ico: 'image/x-icon', avif: 'image/avif' };
   var BIN_EXT = new Set(['pdf', 'zip', 'gz', 'tgz', 'tar', 'rar', '7z', 'bz2', 'xz', 'woff', 'woff2', 'ttf', 'otf', 'eot', 'mp3', 'mp4', 'mov', 'avi', 'mkv', 'wav', 'ogg', 'flac', 'webm', 'class', 'jar', 'exe', 'dll', 'so', 'dylib', 'bin', 'dat', 'db', 'sqlite', 'sqlite3', 'wasm', 'pt', 'onnx', 'pkl', 'pyc', 'o', 'a', 'lib', 'psd', 'sketch', 'fig']);
   var TEXT_HARD_LIMIT = 8 * 1024 * 1024;
+  var EDIT_HARD_LIMIT = 2 * 1024 * 1024;
+  var EDIT_LINE_LIMIT = 100000;
+  var DRAFT_LIMIT = 1024 * 1024;
   var HL_LIMIT = 1200000;
   var RENDER_CAP_STEP = 150000;
   var INDEX_MAX = 40000;
@@ -92,13 +144,18 @@
     hideNoise: true,
     sidebarW: 260,
     sidebarHidden: false,
+    fontSize: 12.5,
     index: null,
     indexRoot: null,
     indexing: false,
     indexTruncated: false,
     qoOpen: false,
+    qoMode: 'files',
     qoResults: [],
     qoCursor: 0,
+    recent: [],
+    recentRoots: [],
+    closedTabs: [],
     searchToken: 0,
     activateToken: 0,
     renderToken: 0,
@@ -107,7 +164,9 @@
     saveTimer: null,
     watchUnsub: null,
     watchTimer: null,
-    searchTimer: null
+    searchTimer: null,
+    editorRefreshTimer: null,
+    isMac: true
   };
 
   function getTab(path) { for (var i = 0; i < S.tabs.length; i++) if (S.tabs[i].path === path) return S.tabs[i]; return null; }
@@ -140,15 +199,31 @@
       langKey: kind === 'text' ? PlainHighlight.detectLang(name) : null,
       loaded: false,
       content: null,
+      diskContent: null,
+      eol: '\n',
+      dirty: false,
+      saving: false,
+      external: false,
+      pinned: false,
+      preview: true,
       lineCount: 0,
       dataUrl: null,
       tooLarge: false,
       error: null,
+      suppressWatchUntil: 0,
       _html: null,
       _rendered: 0,
       scrollTop: 0,
+      scrollLeft: 0,
+      cursorStart: 0,
+      cursorEnd: 0,
       jumpLine: null
     };
+  }
+
+  function canEdit(tab) {
+    return !!(tab && tab.kind === 'text' && tab.loaded && !tab.tooLarge && !tab.error &&
+      (tab.content || '').length <= EDIT_HARD_LIMIT && (tab.lineCount || 0) <= EDIT_LINE_LIMIT);
   }
 
   /* ------------------------------------------------------------- persistence */
@@ -156,19 +231,27 @@
     clearTimeout(S.saveTimer);
     S.saveTimer = setTimeout(saveState, 450);
   }
-  function saveState() {
-    if (!bridge || !bridge.scopedData) return;
+  async function saveState() {
+    if (!bridge || !bridge.scopedData || typeof bridge.scopedData.set !== 'function') return;
     try {
-      bridge.scopedData.set(STATE_KEY, {
+      var drafts = {};
+      S.tabs.forEach(function (t) {
+        if (t.dirty && t.content != null && t.content.length <= DRAFT_LIMIT) drafts[t.path] = t.content;
+      });
+      await bridge.scopedData.set(STATE_KEY, {
         root: S.root,
-        tabs: S.tabs.map(function (t) { return t.path; }),
+        tabs: S.tabs.map(function (t) { return { path: t.path, pinned: !!t.pinned, preview: !!t.preview, cursorStart: t.cursorStart || 0, cursorEnd: t.cursorEnd || 0 }; }),
+        drafts: drafts,
         active: S.active,
         expanded: Array.from(S.expanded).slice(0, 200),
         view: S.view,
         wrap: S.wrap,
         hideNoise: S.hideNoise,
         sidebarWidth: S.sidebarW,
-        sidebarHidden: S.sidebarHidden
+        sidebarHidden: S.sidebarHidden,
+        fontSize: S.fontSize,
+        recent: S.recent.slice(0, 30),
+        recentRoots: S.recentRoots.slice(0, 8)
       });
     } catch (e) { /* storage is best-effort */ }
   }
@@ -188,35 +271,74 @@
   }
   function renderWelcome() {
     var btn = $('welcome-open');
+    var newBtn = $('welcome-new-file');
+    var recent = $('welcome-recent');
     if (!filesApi) {
       $('welcome-title').textContent = 'ChatOSS bridge unavailable';
-      $('welcome-sub').textContent = 'Plain IDE has to run inside ChatOSS to read files from your computer.';
+      $('welcome-sub').textContent = 'Plain IDE has to run inside ChatOSS to read and edit files on your computer.';
       $('welcome-hint').textContent = '';
       btn.hidden = true;
+      newBtn.hidden = true;
+      recent.hidden = true;
       return;
     }
     if (!S.root) {
       $('welcome-title').textContent = 'Plain IDE';
-      $('welcome-sub').textContent = 'Open a project folder and read its code. Everything here is read-only — Plain IDE never modifies your files.';
+      $('welcome-sub').textContent = 'A focused, fast editor for your projects. Open a folder to browse, edit, and search — everything runs locally.';
       $('welcome-hint').textContent = '';
       btn.hidden = false;
+      newBtn.hidden = true;
+      renderRecent(recent, S.recentRoots, true);
       return;
     }
     $('welcome-title').textContent = 'No file open';
-    $('welcome-sub').textContent = 'Pick a file in the Explorer, or press the quick-open shortcut to jump straight to one.';
+    $('welcome-sub').textContent = 'Pick a file in the Explorer, press the quick-open shortcut, or start a new file.';
     $('welcome-hint').textContent = 'Folder: ' + S.root;
     btn.hidden = true;
+    newBtn.hidden = false;
+    renderRecent(recent, S.recent.filter(function (p) { return p.indexOf(S.root) === 0; }), false);
+  }
+  function renderRecent(host, paths, roots) {
+    if (!host) return;
+    var list = (paths || []).slice(0, 6);
+    if (!list.length) { host.hidden = true; host.replaceChildren(); return; }
+    var frag = document.createDocumentFragment();
+    var title = document.createElement('div');
+    title.className = 'welcome-recent-title';
+    title.textContent = roots ? 'Recent folders' : 'Recent files';
+    frag.appendChild(title);
+    list.forEach(function (p) {
+      var row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'recent-row';
+      var nm = document.createElement('span');
+      nm.className = 'recent-name';
+      nm.textContent = baseName(p);
+      var dir = document.createElement('span');
+      dir.className = 'recent-path';
+      dir.textContent = roots ? p : relPath(p);
+      row.appendChild(nm);
+      row.appendChild(dir);
+      row.addEventListener('click', function () {
+        if (roots) setRoot(p);
+        else openFile(p, { preview: false, reveal: true });
+      });
+      frag.appendChild(row);
+    });
+    host.replaceChildren(frag);
+    host.hidden = false;
   }
   function renderWelcomeKeys(isMac) {
     var k = isMac === false
-      ? ['Ctrl+P', 'Ctrl+Shift+F', 'Ctrl+F', 'Ctrl+B', 'Alt+Z']
-      : ['\u2318P', '\u2318\u21E7F', '\u2318F', '\u2318B', '\u2325Z'];
+      ? ['Ctrl+P', 'Ctrl+Shift+P', 'Ctrl+S', 'Ctrl+Shift+F', 'Ctrl+G', 'Ctrl+B']
+      : ['\u2318P', '\u2318\u21E7P', '\u2318S', '\u2318\u21E7F', '\u2318G', '\u2318B'];
     var rows = [
       [k[0], 'Quick open a file'],
-      [k[1], 'Search across the project'],
-      [k[2], 'Find in the current file'],
-      [k[3], 'Toggle the sidebar'],
-      [k[4], 'Toggle word wrap']
+      [k[1], 'Open the command palette'],
+      [k[2], 'Save the current file'],
+      [k[3], 'Search across the project'],
+      [k[4], 'Go to a line'],
+      [k[5], 'Toggle the sidebar']
     ];
     $('welcome-keys').innerHTML = rows.map(function (r) {
       return '<div class="krow"><span class="kbd">' + esc(r[0]) + '</span><span>' + esc(r[1]) + '</span></div>';
@@ -245,6 +367,13 @@
     var rootEl = $('tb-root');
     rootEl.textContent = S.root || 'No folder open';
     rootEl.title = S.root || '';
+    var ide = $('ide');
+    ide.style.setProperty('--myapp-editor-size', S.fontSize + 'px');
+    ide.style.setProperty('--myapp-editor-leading', Math.round(S.fontSize * 1.6) + 'px');
+    var tab = activeTab();
+    $('btn-save').classList.toggle('is-dirty-save', !!(tab && tab.dirty));
+    $('tb-mode').textContent = tab && tab.dirty ? 'Unsaved' : 'Editor';
+    $('cc-label').textContent = S.root ? 'Search ' + baseName(S.root) + ' or run commands' : 'Search files or run commands';
     applyLayout();
   }
 
@@ -275,6 +404,10 @@
   function buildRow(e, path, depth, isRoot) {
     var row = document.createElement('div');
     row.className = 'tree-row' + (e.isDir ? ' is-dir' : ' is-file') + (isRoot ? ' is-root' : '');
+    row.setAttribute('role', 'treeitem');
+    row.setAttribute('aria-selected', 'false');
+    row.tabIndex = -1;
+    if (e.isDir) row.setAttribute('aria-expanded', S.expanded.has(path) ? 'true' : 'false');
     row.dataset.path = path;
     if (e.isDir) row.dataset.dir = '1'; else row.dataset.size = String(e.size || 0);
     row.title = path;
@@ -341,10 +474,10 @@
   function updateTreeActive() {
     var tree = $('tree');
     var prev = tree.querySelectorAll('.tree-row.is-active');
-    for (var i = 0; i < prev.length; i++) prev[i].classList.remove('is-active');
+    for (var i = 0; i < prev.length; i++) { prev[i].classList.remove('is-active'); prev[i].setAttribute('aria-selected', 'false'); }
     if (!S.active) return;
     var row = tree.querySelector('.tree-row[data-path="' + cssQ(S.active) + '"]');
-    if (row) row.classList.add('is-active');
+    if (row) { row.classList.add('is-active'); row.setAttribute('aria-selected', 'true'); }
   }
 
   async function toggleDir(path) {
@@ -415,14 +548,44 @@
   function startWatch(root) {
     stopWatch();
     if (!filesApi || typeof filesApi.watch !== 'function') return;
+    var pending = [];
     try {
-      var un = filesApi.watch(root, function () {
+      var un = filesApi.watch(root, function (events) {
+        pending = pending.concat(Array.isArray(events) ? events : (events ? [events] : []));
         clearTimeout(S.watchTimer);
-        S.watchTimer = setTimeout(function () { refreshVisibleDirs(); }, 700);
+        S.watchTimer = setTimeout(function () {
+          var batch = pending;
+          pending = [];
+          refreshVisibleDirs().then(function () { handleWatchEvents(batch); });
+        }, 700);
       });
       if (typeof un === 'function') S.watchUnsub = un;
       else if (un && typeof un.then === 'function') un.then(function (fn) { if (typeof fn === 'function') S.watchUnsub = fn; });
     } catch (e) { /* watching is optional */ }
+  }
+  async function handleWatchEvents(events) {
+    if (!events || !events.length) return;
+    S.index = null;
+    S.indexRoot = null;
+    var changed = new Set();
+    events.forEach(function (e) { if (e && e.path) changed.add(e.path); });
+    for (var i = 0; i < S.tabs.length; i++) {
+      var tab = S.tabs[i];
+      if (!changed.has(tab.path)) continue;
+      if (tab.dirty || tab.saving || Date.now() < tab.suppressWatchUntil) {
+        tab.external = true;
+        renderTabs();
+        renderStatus();
+        if (tab.dirty) toast(tab.name + ' changed on disk. Save to overwrite it, or Revert File to reload.');
+        continue;
+      }
+      tab.loaded = false;
+      tab.error = null;
+      tab._html = null;
+      await loadTab(tab);
+      if (S.active === tab.path) renderEditor(tab, null);
+      else renderTabs();
+    }
   }
   function stopWatch() {
     if (S.watchUnsub) {
@@ -438,9 +601,16 @@
   }
 
   /* ------------------------------------------------------------ folder open */
-  function setRoot(folder) {
+  async function setRoot(folder) {
+    var dirty = S.tabs.filter(function (t) { return t.dirty; });
+    if (dirty.length) {
+      var choice = await showUnsavedDialog({ name: dirty.length === 1 ? dirty[0].name : dirty.length + ' files' }, 'Save unsaved changes before switching folders?');
+      if (choice === 'cancel') return;
+      if (choice === 'save') { var saved = await saveAllTabs(); if (!saved) return; }
+    }
     stopWatch();
     S.root = folder.replace(/[/\\]+$/, '') || folder;
+    S.recentRoots = [S.root].concat(S.recentRoots.filter(function (p) { return p !== S.root; })).slice(0, 8);
     S.dirCache.clear();
     S.expanded = new Set();
     S.tabs = [];
@@ -450,18 +620,13 @@
     S.indexRoot = null;
     S.indexTruncated = false;
     clearFind();
-    (async function () {
-      var ok = await ensureDir(S.root);
-      S.expanded.add(S.root);
-      renderAll();
-      showPanel('welcome');
-      if (ok) {
-        startWatch(S.root);
-      } else {
-        toast('That folder could not be read.', 'error');
-      }
-      scheduleSave();
-    })();
+    var ok = await ensureDir(S.root);
+    S.expanded.add(S.root);
+    renderAll();
+    showPanel('welcome');
+    if (ok) startWatch(S.root);
+    else toast('That folder could not be read.', 'error');
+    scheduleSave();
   }
 
   async function openFolder() {
@@ -474,7 +639,16 @@
       return;
     }
     if (!folder) return;
-    setRoot(folder);
+    await setRoot(folder);
+  }
+
+  async function openFileDialog() {
+    if (!filesApi || typeof filesApi.openDialog !== 'function') { toast('File access is unavailable here.', 'error'); return; }
+    var path = null;
+    try { path = await filesApi.openDialog({ multiple: false }); } catch (e) { path = null; }
+    if (!path) return;
+    if (Array.isArray(path)) path = path[0];
+    if (path) openFile(path, { preview: false });
   }
 
   /* ------------------------------------------------------------------ tabs */
@@ -483,10 +657,15 @@
     var frag = document.createDocumentFragment();
     S.tabs.forEach(function (t) {
       var tab = document.createElement('div');
-      tab.className = 'tab' + (t.path === S.active ? ' is-active' : '');
+      tab.className = 'tab' + (t.path === S.active ? ' is-active' : '') + (t.dirty ? ' is-dirty' : '') + (t.pinned ? ' is-pinned' : '');
       tab.dataset.path = t.path;
-      tab.title = t.path;
-      tab.addEventListener('click', function () { openFile(t.path); });
+      tab.setAttribute('role', 'tab');
+      tab.setAttribute('aria-selected', t.path === S.active ? 'true' : 'false');
+      tab.title = t.path + (t.dirty ? ' — unsaved changes' : '') + (t.external ? ' — changed on disk' : '');
+      tab.addEventListener('click', function () { openFile(t.path, { preview: false }); });
+      tab.addEventListener('dblclick', function () { togglePin(t.path); });
+      tab.addEventListener('auxclick', function (e) { if (e.button === 1) { e.preventDefault(); closeTab(t.path); } });
+      tab.addEventListener('contextmenu', function (e) { e.preventDefault(); e.stopPropagation(); showTabMenu(e.clientX, e.clientY, t.path); });
 
       var dot = document.createElement('span');
       dot.className = 'fdot ' + (t.kind === 'image' ? 'fd-img' : PlainHighlight.langDot(t.langKey || PlainHighlight.detectLang(t.name)));
@@ -500,7 +679,7 @@
       var close = document.createElement('button');
       close.className = 'tab-close';
       close.type = 'button';
-      close.title = 'Close';
+      close.title = t.dirty ? 'Unsaved changes — click to close' : 'Close';
       close.setAttribute('aria-label', 'Close ' + t.name);
       close.innerHTML = '<svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M4.2 4.2l7.6 7.6M11.8 4.2l-7.6 7.6" /></svg>';
       close.addEventListener('click', function (e) { e.stopPropagation(); closeTab(t.path); });
@@ -511,9 +690,20 @@
     host.replaceChildren(frag);
 
     var has = !!activeTab();
+    var t = activeTab();
+    $('btn-save').disabled = !has || !t || t.kind !== 'text' || !canEdit(t);
     $('btn-wrap').disabled = !has;
     $('btn-copy-path').disabled = !has;
-    $('btn-copy-file').disabled = !has || (activeTab().kind !== 'text');
+    $('btn-copy-file').disabled = !has || (t.kind !== 'text');
+  }
+
+  function togglePin(path) {
+    var t = getTab(path);
+    if (!t) return;
+    t.pinned = !t.pinned;
+    if (t.pinned) t.preview = false;
+    renderTabs();
+    scheduleSave();
   }
 
   function renderBreadcrumbs() {
@@ -544,19 +734,23 @@
     var tab = activeTab();
     var l = [];
     l.push('<span class="st-item"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M1.8 3.2h4l1.4 1.6h7v8H1.8z" /></svg><span>' + esc(S.root ? baseName(S.root) : 'No folder') + '</span></span>');
-    if (tab) l.push('<span class="st-item">' + esc(relPath(tab.path)) + '</span>');
+    if (tab) l.push('<span class="st-item truncate">' + esc(relPath(tab.path)) + '</span>');
     left.innerHTML = l.join('');
 
     var r = [];
     if (tab) {
+      if (tab.external) r.push('<span class="st-item st-warn">Changed on disk</span>');
+      if (tab.saving) r.push('<span class="st-item">Saving…</span>');
+      else if (tab.dirty) r.push('<span class="st-item st-dirty">Unsaved</span>');
       r.push('<span class="st-item">' + esc(PlainHighlight.langLabel(tab.langKey || (tab.kind === 'image' ? 'image' : 'text'))) + '</span>');
       if (tab.size) r.push('<span class="st-item">' + esc(fmtBytes(tab.size)) + '</span>');
       if (tab.kind === 'text' && tab.lineCount) r.push('<span class="st-item">' + tab.lineCount.toLocaleString() + ' lines</span>');
-      r.push('<span class="st-item">Read-only</span>');
-    } else if (S.root) {
-      r.push('<span class="st-item">Read-only</span>');
+      r.push('<span class="st-item">' + (canEdit(tab) ? 'Editable' : 'Read-only') + '</span>');
+      if (tab.kind === 'text') r.push('<span class="st-item">UTF-8</span>');
     }
     right.innerHTML = r.join('');
+    document.title = (tab && tab.dirty ? '● ' : '') + (tab ? tab.name + ' — ' : '') + 'Plain IDE';
+    renderSideChrome();
   }
 
   /* ----------------------------------------------------------- file loading */
@@ -571,10 +765,23 @@
       }
       if (tab.kind === 'binary') { tab.loaded = true; return true; }
       if (tab.size && tab.size > TEXT_HARD_LIMIT) { tab.tooLarge = true; tab.loaded = true; return true; }
+      tab.tooLarge = false;
       var raw = await filesApi.readFile(tab.path);
-      var text = String(raw == null ? '' : raw).replace(/\r\n?/g, '\n');
+      var rawText = String(raw == null ? '' : raw);
+      tab.eol = rawText.indexOf('\r\n') >= 0 ? '\r\n' : '\n';
+      var text = rawText.replace(/\r\n?/g, '\n');
       if (/\u0000/.test(text.slice(0, 8192))) { tab.kind = 'binary'; tab.loaded = true; return true; }
+      if (text.length > TEXT_HARD_LIMIT) {
+        tab.tooLarge = true;
+        tab.size = text.length;
+        tab.content = null;
+        tab.loaded = true;
+        return true;
+      }
       tab.content = text;
+      tab.diskContent = text;
+      tab.dirty = false;
+      tab.external = false;
       tab.lineCount = countLines(text);
       if (!tab.size) tab.size = text.length;
       tab.langKey = tab.langKey || PlainHighlight.detectLang(tab.name);
@@ -602,7 +809,22 @@
       await loadTab(tab);
       if (myToken !== S.activateToken) return;
     }
+    if (tab._draft != null && tab.kind === 'text') {
+      if (tab.error) { tab.error = null; tab.diskContent = tab.diskContent == null ? '' : tab.diskContent; }
+      tab.tooLarge = false;
+      tab.content = String(tab._draft);
+      tab.lineCount = countLines(tab.content);
+      tab.dirty = tab.content !== tab.diskContent;
+      tab._html = null;
+      delete tab._draft;
+    }
     renderEditor(tab, opts && opts.line);
+    if (canEdit(tab)) {
+      var ta = $('code-editor');
+      if (ta && !ta.hidden) {
+        try { ta.focus({ preventScroll: true }); } catch (e) { ta.focus(); }
+      }
+    }
   }
 
   async function openFile(path, opts) {
@@ -610,20 +832,40 @@
     opts = opts || {};
     var tab = getTab(path);
     if (!tab) {
+      if (opts.preview !== false) {
+        var oldPreview = S.tabs.filter(function (t) { return t.preview && !t.dirty && !t.pinned && t.path !== path; })[0];
+        if (oldPreview) S.tabs.splice(S.tabs.indexOf(oldPreview), 1);
+      }
       tab = mkTab(path, opts.size);
+      tab.preview = opts.preview !== false;
       S.tabs.push(tab);
+    } else if (opts.preview === false) {
+      tab.preview = false;
     }
+    if (opts.preview === false) tab.preview = false;
+    S.recent = [path].concat(S.recent.filter(function (p) { return p !== path; })).slice(0, 30);
     await activate(path, opts);
     if (opts.reveal) revealInExplorer(path);
     scheduleSave();
   }
 
-  function closeTab(path) {
+  async function closeTab(path, force) {
     var idx = -1;
     for (var i = 0; i < S.tabs.length; i++) if (S.tabs[i].path === path) { idx = i; break; }
-    if (idx < 0) return;
+    if (idx < 0) return false;
+    var tab = S.tabs[idx];
+    if (tab.dirty && !force) {
+      var choice = await showUnsavedDialog(tab);
+      if (choice === 'cancel') return false;
+      if (choice === 'save') {
+        var saved = await saveTab(tab);
+        if (!saved) return false;
+      }
+    }
     var wasActive = S.active === path;
     S.tabs.splice(idx, 1);
+    S.closedTabs.push({ path: tab.path, pinned: tab.pinned });
+    if (S.closedTabs.length > 20) S.closedTabs.shift();
     if (wasActive) {
       var next = S.tabs[idx] || S.tabs[idx - 1] || null;
       S.active = next ? next.path : null;
@@ -641,6 +883,15 @@
       renderTabs();
     }
     scheduleSave();
+    return true;
+  }
+
+  async function closeTabs(paths) {
+    for (var i = 0; i < paths.length; i++) {
+      var ok = await closeTab(paths[i], false);
+      if (!ok) return false;
+    }
+    return true;
   }
 
   /* ------------------------------------------------------------ code render */
@@ -653,6 +904,12 @@
   function renderEditor(tab, line) {
     if (S.curTab && S.curTab !== tab && S.curTab.kind === 'text' && !$('code-scroll').hidden) {
       S.curTab.scrollTop = $('code-scroll').scrollTop;
+      S.curTab.scrollLeft = $('code-scroll').scrollLeft;
+      var oldEditor = $('code-editor');
+      if (oldEditor && !oldEditor.hidden) {
+        S.curTab.cursorStart = oldEditor.selectionStart || 0;
+        S.curTab.cursorEnd = oldEditor.selectionEnd || 0;
+      }
     }
     S.curTab = tab;
     renderTabs();
@@ -690,20 +947,22 @@
     btn.addEventListener('click', function () {
       wrap.remove();
       S.renderCap = Math.min(total, S.renderCap + RENDER_CAP_STEP);
-      renderChunks(tab, S.renderToken, null);
+      renderChunks(tab, S.renderToken, null, true);
     });
     wrap.appendChild(btn);
     host.appendChild(wrap);
   }
 
-  async function renderChunks(tab, token, targetLine) {
+  async function renderChunks(tab, token, targetLine, preserveScroll) {
     var scroller = $('code-scroll');
     var host = $('code-lines');
-    var html = tab._html;
+    var html = tab._html || [];
     var total = html.length;
     var cap = Math.min(S.renderCap, total);
     var CHUNK = 900;
     var i = tab._rendered;
+    var keepTop = scroller.scrollTop;
+    var keepLeft = scroller.scrollLeft;
     var buf = [];
     while (i < cap) {
       if (token !== S.renderToken) return;
@@ -715,41 +974,319 @@
       host.insertAdjacentHTML('beforeend', buf.join(''));
       i = end;
       tab._rendered = i;
+      syncEditorMetrics();
       if (i < cap) await nextFrame();
     }
     renderStatus();
     var existing = host.querySelector('.load-more');
     if (existing) existing.remove();
     if (total > tab._rendered) appendLoadMore(tab, total);
-    scroller.scrollTop = tab.scrollTop || 0;
+    if (preserveScroll) {
+      scroller.scrollTop = keepTop;
+      scroller.scrollLeft = keepLeft;
+    } else {
+      scroller.scrollTop = tab.scrollTop || 0;
+      scroller.scrollLeft = tab.scrollLeft || 0;
+    }
+    syncEditorMetrics();
     if (targetLine) {
       var row = host.querySelector('.cl[data-line="' + targetLine + '"]');
       if (row) {
-        row.scrollIntoView({ block: 'center' });
-        row.classList.add('cl-flag', 'cl-active');
+        goToLine(targetLine, 1, false);
+        row.classList.add('cl-flag');
         setTimeout(function () { row.classList.remove('cl-flag'); }, 1800);
-        setSelStatus('Ln ' + targetLine);
       } else if (tab._rendered < total) {
         S.renderCap = Math.min(total, tab._rendered + RENDER_CAP_STEP);
         var more = host.querySelector('.load-more');
         if (more) more.remove();
-        await renderChunks(tab, token, targetLine);
+        await renderChunks(tab, token, targetLine, preserveScroll);
         return;
       }
     }
     if (!$('find-widget').hidden && $('find-input').value) runFind();
+    updateCursorUI();
   }
 
-  function renderCode(tab, targetLine) {
+  function renderCode(tab, targetLine, preserveEditor) {
     showPanel('code');
     var host = $('code-lines');
+    tab._renderedLineCount = tab.lineCount;
     host.classList.toggle('wrap', !!S.wrap);
     if (!tab._html) tab._html = buildLines(tab);
+    var previousRendered = tab._rendered || 0;
     tab._rendered = 0;
-    S.renderCap = RENDER_CAP_STEP;
+    S.renderCap = preserveEditor
+      ? Math.max(RENDER_CAP_STEP, previousRendered)
+      : Math.max(RENDER_CAP_STEP, targetLine ? targetLine + 100 : RENDER_CAP_STEP);
     host.replaceChildren();
+    setupCodeEditor(tab, !!preserveEditor);
     var token = ++S.renderToken;
-    renderChunks(tab, token, targetLine);
+    renderChunks(tab, token, targetLine, !!preserveEditor);
+  }
+
+  function setupCodeEditor(tab, preserve) {
+    var ta = $('code-editor');
+    if (!ta) return;
+    var editable = canEdit(tab);
+    ta.hidden = !editable;
+    if (!editable) {
+      ta.value = '';
+      ta.readOnly = true;
+      return;
+    }
+    if (!preserve) {
+      ta.value = tab.content || '';
+      var cs = clamp(Number(tab.cursorStart) || 0, 0, ta.value.length);
+      var ce = clamp(Number(tab.cursorEnd) || cs, cs, ta.value.length);
+      try { ta.setSelectionRange(cs, ce); } catch (e) { /* ignore */ }
+    }
+    ta.readOnly = !canEdit(tab);
+    ta.classList.toggle('wrap', !!S.wrap);
+    ta.setAttribute('wrap', S.wrap ? 'soft' : 'off');
+    ta.setAttribute('aria-label', canEdit(tab) ? 'Code editor — ' + tab.name : 'Read-only code view — ' + tab.name);
+    syncEditorMetrics();
+    updateCursorUI();
+  }
+
+  function syncEditorMetrics() {
+    var ta = $('code-editor');
+    var host = $('code-lines');
+    var scroller = $('code-scroll');
+    if (!ta || !host || !scroller || ta.hidden || scroller.hidden) return;
+    var width = S.wrap ? scroller.clientWidth : Math.max(scroller.clientWidth, host.scrollWidth);
+    var height = Math.max(scroller.clientHeight, host.scrollHeight);
+    ta.style.width = Math.max(1, width) + 'px';
+    ta.style.height = Math.max(1, height) + 'px';
+    if (!S.wrap) ta.style.width = Math.max(width, ta.scrollWidth) + 'px';
+    ta.style.height = Math.max(height, ta.scrollHeight) + 'px';
+  }
+
+  function refreshEditorHighlight(tab) {
+    if (!tab || activeTab() !== tab || !tab.loaded || tab.kind !== 'text' || $('code-scroll').hidden) return;
+    tab._html = null;
+    renderCode(tab, null, true);
+  }
+
+  function updateCursorUI() {
+    var ta = $('code-editor');
+    var host = $('code-lines');
+    if (!ta || !host || ta.hidden) return;
+    var value = ta.value || '';
+    var start = ta.selectionStart || 0;
+    var end = ta.selectionEnd || 0;
+    var lc = lineColAt(value, start);
+    var rows = host.querySelectorAll('.cl-cursor');
+    for (var i = 0; i < rows.length; i++) rows[i].classList.remove('cl-cursor');
+    var row = host.querySelector('.cl[data-line="' + lc.line + '"]');
+    if (row) row.classList.add('cl-cursor');
+    if (end > start) {
+      var lc2 = lineColAt(value, end);
+      var chars = end - start;
+      setSelStatus(lc.line === lc2.line
+        ? 'Ln ' + lc.line + ', Col ' + lc.col + ' · ' + chars.toLocaleString() + ' selected'
+        : 'Ln ' + lc.line + '–' + lc2.line + ' · ' + chars.toLocaleString() + ' selected');
+    } else {
+      setSelStatus('Ln ' + lc.line + ', Col ' + lc.col);
+    }
+  }
+
+  function goToLine(line, col, focus) {
+    var tab = activeTab();
+    if (!tab || tab.kind !== 'text') return;
+    var max = Math.max(1, tab.lineCount || countLines(tab.content || ''));
+    line = clamp(parseInt(line, 10) || 1, 1, max);
+    col = Math.max(1, parseInt(col, 10) || 1);
+    var ta = $('code-editor');
+    if (ta && !ta.hidden && canEdit(tab)) {
+      var pos = offsetAt(ta.value, line, col);
+      if (focus !== false) ta.focus();
+      ta.setSelectionRange(pos, pos);
+    }
+    var host = $('code-lines');
+    var row = host.querySelector('.cl[data-line="' + line + '"]');
+    if (row) row.scrollIntoView({ block: 'center' });
+    updateCursorUI();
+    setSelStatus('Ln ' + line + ', Col ' + col);
+  }
+
+  function updateCurrentLineFast(tab) {
+    if (!tab || tab._renderedLineCount !== tab.lineCount) return;
+    var ta = $('code-editor');
+    var host = $('code-lines');
+    if (!ta || !host) return;
+    var pos = ta.selectionStart || 0;
+    var lc = lineColAt(tab.content || '', pos);
+    var row = host.querySelector('.cl[data-line="' + lc.line + '"]');
+    if (!row) return;
+    var start = (tab.content || '').lastIndexOf('\n', Math.max(0, pos - 1)) + 1;
+    var end = (tab.content || '').indexOf('\n', pos);
+    if (end < 0) end = (tab.content || '').length;
+    var lineText = (tab.content || '').slice(start, end);
+    var html = '';
+    if ((tab.content || '').length <= HL_LIMIT) {
+      try { html = PlainHighlight.highlightLines(lineText, tab.langKey)[0] || ''; } catch (e) { html = esc(lineText); }
+    } else html = esc(lineText);
+    var cell = row.querySelector('.lc');
+    if (cell) cell.innerHTML = html;
+  }
+
+  function onEditorInput() {
+    var tab = activeTab();
+    if (!tab || !canEdit(tab)) return;
+    var ta = $('code-editor');
+    tab.content = ta.value;
+    tab.cursorStart = ta.selectionStart || 0;
+    tab.cursorEnd = ta.selectionEnd || 0;
+    tab.lineCount = countLines(tab.content);
+    var wasDirty = tab.dirty;
+    tab.dirty = tab.content !== tab.diskContent;
+    if (tab.dirty) tab.preview = false;
+    tab._html = null;
+    tab.external = false;
+    var structureChanged = tab._renderedLineCount !== tab.lineCount;
+    if (!structureChanged) updateCurrentLineFast(tab);
+    updateCursorUI();
+    if (wasDirty !== tab.dirty) { renderTabs(); renderStatus(); }
+    else renderStatus();
+    scheduleSave();
+    clearTimeout(S.editorRefreshTimer);
+    if (structureChanged) refreshEditorHighlight(tab);
+    else S.editorRefreshTimer = setTimeout(function () { refreshEditorHighlight(tab); }, 180);
+  }
+
+  /* --------------------------------------------------------------- saving */
+  async function saveTab(tab) {
+    if (!tab || tab.kind !== 'text' || tab.content == null) return false;
+    if (!filesApi || typeof filesApi.writeFile !== 'function') {
+      toast('Saving is unavailable here.', 'error');
+      return false;
+    }
+    tab.saving = true;
+    renderTabs();
+    renderStatus();
+    try {
+      var output = tab.eol === '\r\n' ? tab.content.replace(/\n/g, '\r\n') : tab.content;
+      await filesApi.writeFile(tab.path, output);
+      tab.diskContent = tab.content;
+      tab.dirty = false;
+      tab.external = false;
+      tab.size = output.length;
+      tab.suppressWatchUntil = Date.now() + 1600;
+      toast('Saved ' + tab.name);
+      scheduleSave();
+      return true;
+    } catch (err) {
+      toast('Could not save ' + tab.name + ' — ' + ((err && (err.message || err)) || 'permission denied'), 'error');
+      return false;
+    } finally {
+      tab.saving = false;
+      renderTabs();
+      renderStatus();
+    }
+  }
+
+  async function saveAllTabs() {
+    var dirty = S.tabs.filter(function (t) { return t.dirty && t.kind === 'text'; });
+    if (!dirty.length) { toast('No unsaved changes'); return true; }
+    for (var i = 0; i < dirty.length; i++) {
+      var ok = await saveTab(dirty[i]);
+      if (!ok) return false;
+    }
+    return true;
+  }
+
+  async function saveActive(as) {
+    var tab = activeTab();
+    if (!tab || tab.kind !== 'text' || tab.content == null) return false;
+    if (!as) return saveTab(tab);
+    if (!filesApi || typeof filesApi.saveDialog !== 'function') return false;
+    var path = null;
+    try {
+      path = await filesApi.saveDialog({ defaultPath: tab.path });
+    } catch (e) { path = null; }
+    if (!path) return false;
+    tab.path = path;
+    tab.name = baseName(path);
+    tab.langKey = PlainHighlight.detectLang(tab.name);
+    tab.pinned = false;
+    tab.preview = false;
+    S.recent = [path].concat(S.recent.filter(function (p) { return p !== path; })).slice(0, 30);
+    var ok = await saveTab(tab);
+    if (ok && S.root && path.indexOf(S.root) === 0) refreshTree(false);
+    renderTabs();
+    renderBreadcrumbs();
+    scheduleSave();
+    return ok;
+  }
+
+  async function createNewFile() {
+    if (!filesApi || typeof filesApi.saveDialog !== 'function') { toast('File access is unavailable here.', 'error'); return; }
+    if (!S.root) { toast('Open a folder first.'); return; }
+    var path = null;
+    try {
+      path = await filesApi.saveDialog({ defaultPath: joinPath(S.root, 'untitled.txt') });
+    } catch (e) { path = null; }
+    if (!path) return;
+    var tab = mkTab(path, 0);
+    try {
+      await filesApi.writeFile(path, '');
+      tab.loaded = true;
+      tab.content = '';
+      tab.diskContent = '';
+      tab.lineCount = 1;
+      tab.preview = false;
+    } catch (err) {
+      toast('Could not create file — ' + ((err && (err.message || err)) || 'permission denied'), 'error');
+      return;
+    }
+    S.tabs = S.tabs.filter(function (t) { return t.path !== path; });
+    S.tabs.push(tab);
+    S.recent = [path].concat(S.recent.filter(function (p) { return p !== path; })).slice(0, 30);
+    await ensureDir(S.root, true);
+    renderTree();
+    await activate(path, { preview: false });
+    if (S.root && path.indexOf(S.root) === 0) await revealInExplorer(path);
+    scheduleSave();
+  }
+
+  async function revertActive() {
+    var tab = activeTab();
+    if (!tab || tab.kind !== 'text') return;
+    if (tab.dirty) {
+      var choice = await showUnsavedDialog(tab, 'Discard changes and reload this file from disk?');
+      if (choice === 'cancel') return;
+      if (choice === 'save') { await saveTab(tab); return; }
+    }
+    tab.loaded = false;
+    tab.error = null;
+    tab.content = null;
+    tab.diskContent = null;
+    tab._html = null;
+    tab.scrollTop = 0;
+    await loadTab(tab);
+    renderEditor(tab, null);
+    toast('Reloaded ' + tab.name);
+    scheduleSave();
+  }
+
+  /* ------------------------------------------------------------- dialogs */
+  var dialogResolve = null;
+  function showUnsavedDialog(tab, message) {
+    return new Promise(function (resolve) {
+      if (dialogResolve) dialogResolve('cancel');
+      dialogResolve = resolve;
+      $('confirm-title').textContent = 'Unsaved changes';
+      $('confirm-body').textContent = message || ('Do you want to save the changes you made to ' + tab.name + '? Your changes will be lost if you don’t save them.');
+      $('confirm-save').textContent = message ? 'Save' : 'Save';
+      $('confirm-overlay').hidden = false;
+      setTimeout(function () { $('confirm-save').focus(); }, 0);
+    });
+  }
+  function finishDialog(choice) {
+    $('confirm-overlay').hidden = true;
+    var resolve = dialogResolve;
+    dialogResolve = null;
+    if (resolve) resolve(choice);
   }
 
   /* ------------------------------------------------------------------- find */
@@ -761,6 +1298,8 @@
   }
   function setSelStatus(text) { $('st-sel').textContent = text || ''; }
   function updateSelectionStatus() {
+    var ta = $('code-editor');
+    if (ta && document.activeElement === ta) return;
     var sel = document.getSelection();
     if (!sel || sel.rangeCount === 0 || sel.isCollapsed) { setSelStatus(''); return; }
     var a = nodeLine(sel.anchorNode), b = nodeLine(sel.focusNode);
@@ -852,10 +1391,11 @@
     focusFindMark();
   }
 
-  function openFind() {
+  function openFind(replace) {
     var tab = activeTab();
-    if (!tab || tab.kind !== 'text' || !tab.content) { toast('Open a text file to search inside it.', 'error'); return; }
+    if (!tab || tab.kind !== 'text' || tab.content == null) { toast('Open a text file to search inside it.', 'error'); return; }
     $('find-widget').hidden = false;
+    if (replace) setReplaceVisible(true);
     var input = $('find-input');
     input.focus();
     input.select();
@@ -866,11 +1406,231 @@
     clearFind();
     $('find-count').textContent = '';
   }
+  function setReplaceVisible(show) {
+    $('replace-input').hidden = !show;
+    $('replace-one').hidden = !show;
+    $('replace-all').hidden = !show;
+    $('find-replace-toggle').classList.toggle('is-active', !!show);
+    if (show) $('replace-input').focus();
+  }
+  function toggleReplace() { setReplaceVisible($('replace-input').hidden); }
+
+  function rawFindNext(select) {
+    var tab = activeTab();
+    var ta = $('code-editor');
+    if (!tab || !ta || !canEdit(tab)) return null;
+    var q = $('find-input').value;
+    if (!q) return null;
+    var caseSensitive = $('find-case').checked;
+    var hay = caseSensitive ? ta.value : ta.value.toLowerCase();
+    var needle = caseSensitive ? q : q.toLowerCase();
+    var from = Math.max(0, ta.selectionEnd || 0);
+    var at = hay.indexOf(needle, from);
+    if (at < 0) at = hay.indexOf(needle, 0);
+    if (at < 0) return null;
+    if (select) {
+      ta.focus();
+      ta.setSelectionRange(at, at + q.length);
+      var row = $('code-lines').querySelector('.cl[data-line="' + lineColAt(ta.value, at).line + '"]');
+      if (row) row.scrollIntoView({ block: 'center' });
+      updateCursorUI();
+    }
+    return { start: at, end: at + q.length };
+  }
+
+  function replaceCurrent() {
+    var tab = activeTab();
+    var ta = $('code-editor');
+    if (!tab || !ta || !canEdit(tab)) return;
+    var q = $('find-input').value;
+    if (!q) return;
+    var sel = ta.value.slice(ta.selectionStart, ta.selectionEnd);
+    var caseSensitive = $('find-case').checked;
+    var matches = caseSensitive ? sel === q : sel.toLowerCase() === q.toLowerCase();
+    var found = matches ? { start: ta.selectionStart, end: ta.selectionEnd } : rawFindNext(true);
+    if (!found) { toast('No matches'); return; }
+    if (!matches) return;
+    ta.setRangeText($('replace-input').value, found.start, found.end, 'end');
+    onEditorInput();
+    runFind();
+    rawFindNext(true);
+  }
+
+  function replaceAll() {
+    var tab = activeTab();
+    var ta = $('code-editor');
+    if (!tab || !ta || !canEdit(tab)) return;
+    var q = $('find-input').value;
+    if (!q) return;
+    var caseSensitive = $('find-case').checked;
+    var re = new RegExp(escapeRegExp(q), caseSensitive ? 'g' : 'gi');
+    var matches = ta.value.match(re);
+    if (!matches || !matches.length) { toast('No matches'); return; }
+    ta.setRangeText(ta.value.replace(re, $('replace-input').value), 0, ta.value.length, 'end');
+    onEditorInput();
+    runFind();
+    toast('Replaced ' + matches.length.toLocaleString() + ' occurrence' + (matches.length === 1 ? '' : 's'));
+  }
+
+  /* -------------------------------------------------------------- commands */
+  function cmdKey(mac, other) { return S.isMac ? mac : other; }
+  function commandList() {
+    return [
+      { id: 'quickOpen', label: 'Go to File…', detail: 'Quick open', key: cmdKey('\u2318P', 'Ctrl+P') },
+      { id: 'openFolder', label: 'Open Folder…', detail: 'Workspace', key: '' },
+      { id: 'openFile', label: 'Open File…', detail: 'File', key: cmdKey('\u2318O', 'Ctrl+O') },
+      { id: 'newFile', label: 'New File…', detail: 'File', key: cmdKey('\u2318N', 'Ctrl+N') },
+      { id: 'save', label: 'Save', detail: 'File', key: cmdKey('\u2318S', 'Ctrl+S') },
+      { id: 'saveAll', label: 'Save All', detail: 'File', key: cmdKey('\u2325\u2318S', 'Ctrl+Alt+S') },
+      { id: 'saveAs', label: 'Save As…', detail: 'File', key: cmdKey('\u21E7\u2318S', 'Ctrl+Shift+S') },
+      { id: 'revert', label: 'Revert File', detail: 'File', key: '' },
+      { id: 'closeEditor', label: 'Close Editor', detail: 'View', key: cmdKey('\u2318W', 'Ctrl+W') },
+      { id: 'closeOthers', label: 'Close Other Editors', detail: 'View', key: '' },
+      { id: 'closeSaved', label: 'Close Saved Editors', detail: 'View', key: '' },
+      { id: 'closeAll', label: 'Close All Editors', detail: 'View', key: '' },
+      { id: 'reopenClosed', label: 'Reopen Closed Editor', detail: 'View', key: cmdKey('\u21E7\u2318T', 'Ctrl+Shift+T') },
+      { id: 'pinEditor', label: 'Pin / Unpin Editor', detail: 'View', key: '' },
+      { id: 'nextTab', label: 'Next Editor', detail: 'View', key: 'Ctrl+Tab' },
+      { id: 'prevTab', label: 'Previous Editor', detail: 'View', key: 'Ctrl+Shift+Tab' },
+      { id: 'goToLine', label: 'Go to Line / Column…', detail: 'Go', key: cmdKey('\u2318G', 'Ctrl+G') },
+      { id: 'find', label: 'Find in File', detail: 'Search', key: cmdKey('\u2318F', 'Ctrl+F') },
+      { id: 'replace', label: 'Replace in File', detail: 'Search', key: cmdKey('\u2318H', 'Ctrl+H') },
+      { id: 'findInFiles', label: 'Find in Files', detail: 'Search', key: cmdKey('\u21E7\u2318F', 'Ctrl+Shift+F') },
+      { id: 'toggleComment', label: 'Toggle Line Comment', detail: 'Edit', key: cmdKey('\u2318/', 'Ctrl+/') },
+      { id: 'toggleSidebar', label: 'Toggle Sidebar', detail: 'View', key: cmdKey('\u2318B', 'Ctrl+B') },
+      { id: 'toggleWrap', label: 'Toggle Word Wrap', detail: 'View', key: cmdKey('\u2325Z', 'Alt+Z') },
+      { id: 'fontInc', label: 'Increase Editor Font Size', detail: 'View', key: '' },
+      { id: 'fontDec', label: 'Decrease Editor Font Size', detail: 'View', key: '' },
+      { id: 'fontReset', label: 'Reset Editor Font Size', detail: 'View', key: '' },
+      { id: 'refresh', label: 'Refresh Explorer', detail: 'Workspace', key: '' },
+      { id: 'collapseAll', label: 'Collapse Folders in Explorer', detail: 'Workspace', key: '' },
+      { id: 'toggleNoise', label: 'Toggle Hidden / Noise Files', detail: 'Workspace', key: '' },
+      { id: 'copyPath', label: 'Copy File Path', detail: 'File', key: '' },
+      { id: 'copyRelPath', label: 'Copy Relative File Path', detail: 'File', key: '' },
+      { id: 'copyContents', label: 'Copy File Contents', detail: 'File', key: '' },
+      { id: 'welcome', label: 'Show Welcome', detail: 'Help', key: '' }
+    ];
+  }
+
+  function runCommand(id) {
+    var t = activeTab();
+    if (id === 'quickOpen') openQuickOpen('files');
+    else if (id === 'openFolder') openFolder();
+    else if (id === 'openFile') openFileDialog();
+    else if (id === 'newFile') createNewFile();
+    else if (id === 'save') saveActive(false);
+    else if (id === 'saveAll') saveAllTabs();
+    else if (id === 'saveAs') saveActive(true);
+    else if (id === 'revert') revertActive();
+    else if (id === 'closeEditor') { if (t) closeTab(t.path); }
+    else if (id === 'closeOthers') closeTabs(S.tabs.filter(function (x) { return x.path !== S.active; }).map(function (x) { return x.path; }));
+    else if (id === 'closeSaved') closeTabs(S.tabs.filter(function (x) { return !x.dirty; }).map(function (x) { return x.path; }));
+    else if (id === 'closeAll') closeTabs(S.tabs.map(function (x) { return x.path; }));
+    else if (id === 'reopenClosed') reopenClosedTab();
+    else if (id === 'pinEditor') { if (t) togglePin(t.path); }
+    else if (id === 'nextTab') cycleTab(1);
+    else if (id === 'prevTab') cycleTab(-1);
+    else if (id === 'goToLine') openGotoLine();
+    else if (id === 'find') openFind(false);
+    else if (id === 'replace') openFind(true);
+    else if (id === 'findInFiles') { setView('search'); $('search-input').focus(); $('search-input').select(); }
+    else if (id === 'toggleComment') toggleLineComment();
+    else if (id === 'toggleSidebar') toggleSidebar();
+    else if (id === 'toggleWrap') toggleWrap();
+    else if (id === 'fontInc') setFontSize(S.fontSize + 0.5);
+    else if (id === 'fontDec') setFontSize(S.fontSize - 0.5);
+    else if (id === 'fontReset') setFontSize(12.5);
+    else if (id === 'refresh') refreshTree(true);
+    else if (id === 'collapseAll') collapseAll();
+    else if (id === 'toggleNoise') toggleNoise();
+    else if (id === 'copyPath') { if (t) copyText(t.path, 'Path copied'); }
+    else if (id === 'copyRelPath') { if (t) copyText(relPath(t.path), 'Relative path copied'); }
+    else if (id === 'copyContents') { if (t && t.kind === 'text' && t.content != null) copyText(t.content, 'File contents copied'); }
+    else if (id === 'welcome') showPanel('welcome');
+  }
+
+  function cycleTab(delta) {
+    if (S.tabs.length < 2) return;
+    var idx = -1;
+    for (var i = 0; i < S.tabs.length; i++) if (S.tabs[i].path === S.active) { idx = i; break; }
+    var next = (idx + delta + S.tabs.length) % S.tabs.length;
+    openFile(S.tabs[next].path, { preview: false });
+  }
+
+  function reopenClosedTab() {
+    var last = S.closedTabs.pop();
+    if (!last) { toast('No recently closed editor'); return; }
+    openFile(last.path, { preview: false });
+    var t = getTab(last.path);
+    if (t) { t.pinned = !!last.pinned; t.preview = false; renderTabs(); }
+  }
+
+  function setFontSize(size) {
+    S.fontSize = clamp(Math.round(size * 2) / 2, 9, 24);
+    renderSideChrome();
+    syncEditorMetrics();
+    scheduleSave();
+  }
+
+  /* ---------------------------------------------------------- context menu */
+  function showContextMenu(x, y, items) {
+    var host = $('context-menu');
+    var frag = document.createDocumentFragment();
+    items.forEach(function (item) {
+      if (item.sep) {
+        var sep = document.createElement('div');
+        sep.className = 'cm-sep';
+        frag.appendChild(sep);
+        return;
+      }
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'cm-item';
+      btn.disabled = !!item.disabled;
+      var label = document.createElement('span');
+      label.textContent = item.label;
+      btn.appendChild(label);
+      if (item.key) {
+        var key = document.createElement('span');
+        key.className = 'cm-key';
+        key.textContent = item.key;
+        btn.appendChild(key);
+      }
+      btn.addEventListener('click', function () { hideContextMenu(); if (item.run) item.run(); });
+      frag.appendChild(btn);
+    });
+    host.replaceChildren(frag);
+    host.hidden = false;
+    var w = host.offsetWidth, h = host.offsetHeight;
+    host.style.left = clamp(x, 4, Math.max(4, window.innerWidth - w - 4)) + 'px';
+    host.style.top = clamp(y, 4, Math.max(4, window.innerHeight - h - 4)) + 'px';
+  }
+  function hideContextMenu() { var host = $('context-menu'); if (host) host.hidden = true; }
+  function showTabMenu(x, y, path) {
+    var t = getTab(path);
+    if (!t) return;
+    showContextMenu(x, y, [
+      { label: t.pinned ? 'Unpin Editor' : 'Pin Editor', run: function () { togglePin(path); } },
+      { sep: true },
+      { label: 'Close', key: cmdKey('\u2318W', 'Ctrl+W'), run: function () { closeTab(path); } },
+      { label: 'Close Others', run: function () { closeTabs(S.tabs.filter(function (x) { return x.path !== path; }).map(function (x) { return x.path; })); } },
+      { label: 'Close Saved', run: function () { closeTabs(S.tabs.filter(function (x) { return !x.dirty && x.path !== path; }).map(function (x) { return x.path; })); } },
+      { label: 'Close All', run: function () { closeTabs(S.tabs.map(function (x) { return x.path; })); } },
+      { sep: true },
+      { label: 'Copy Path', run: function () { copyText(path, 'Path copied'); } },
+      { label: 'Copy Relative Path', run: function () { copyText(relPath(path), 'Relative path copied'); } },
+      { label: 'Reveal in Explorer', run: function () { setView('explorer'); revealInExplorer(path); } }
+    ]);
+  }
 
   /* -------------------------------------------------------------- quick open */
   function updateQoFoot() {
     var foot = $('qo-foot');
     var parts = [];
+    if (S.qoMode === 'commands') {
+      foot.textContent = 'Command Palette · Type to filter, Enter to run';
+      return;
+    }
     if (S.indexing) parts.push('Indexing\u2026 ' + (S.index ? S.index.length.toLocaleString() : '0') + ' files');
     else if (S.index) parts.push(S.index.length.toLocaleString() + ' files indexed' + (S.indexTruncated ? ' (capped)' : ''));
     else parts.push('Not indexed yet');
@@ -944,13 +1704,81 @@
     return out;
   }
 
+  function renderCommandList() {
+    var host = $('qo-list');
+    var q = $('qo-input').value.replace(/^>/, '').trim().toLowerCase();
+    var all = commandList();
+    var results = [];
+    if (!q) {
+      results = all.map(function (c) { return { c: c, score: 0 }; });
+    } else {
+      all.forEach(function (c) {
+        var hay = (c.label + ' ' + c.detail).toLowerCase();
+        var m = fuzzy(q, hay);
+        if (m) results.push({ c: c, score: m.score + (c.label.toLowerCase().indexOf(q) >= 0 ? 20 : 0) });
+      });
+      results.sort(function (a, b) { return b.score - a.score; });
+    }
+    S.qoResults = results.map(function (r) { return r.c; });
+    if (S.qoCursor >= S.qoResults.length) S.qoCursor = Math.max(0, S.qoResults.length - 1);
+    var frag = document.createDocumentFragment();
+    if (!S.qoResults.length) {
+      var empty = document.createElement('div');
+      empty.className = 'qo-empty';
+      empty.textContent = 'No matching commands.';
+      frag.appendChild(empty);
+    } else {
+      S.qoResults.forEach(function (c, i) {
+        var row = document.createElement('div');
+        row.className = 'qo-row' + (i === S.qoCursor ? ' is-sel' : '');
+        row.dataset.index = String(i);
+        var nm = document.createElement('span');
+        nm.className = 'qo-name';
+        var m = q ? fuzzy(q, c.label.toLowerCase()) : null;
+        nm.innerHTML = m ? highlightChars(c.label, m.pos) : esc(c.label);
+        var detail = document.createElement('span');
+        detail.className = 'qo-dir command-detail';
+        detail.textContent = c.detail;
+        row.appendChild(nm);
+        row.appendChild(detail);
+        if (c.key) {
+          var key = document.createElement('span');
+          key.className = 'qo-shortcut';
+          key.textContent = c.key;
+          row.appendChild(key);
+        }
+        row.addEventListener('click', (function (cmd) { return function () { runQuickCommand(cmd); }; })(c));
+        frag.appendChild(row);
+      });
+    }
+    host.replaceChildren(frag);
+    var sel = host.querySelector('.qo-row.is-sel');
+    if (sel) sel.scrollIntoView({ block: 'nearest' });
+    updateQoFoot();
+  }
+
+  function runQuickCommand(cmd) {
+    if (!cmd) return;
+    closeQuickOpen();
+    runCommand(cmd.id);
+  }
+
   function renderQuickList() {
+    if (S.qoMode === 'commands') { renderCommandList(); return; }
     var host = $('qo-list');
     var q = $('qo-input').value.trim().toLowerCase();
     var results = [];
     if (S.index) {
       if (!q) {
-        results = S.index.slice(0, 300).map(function (e) { return { e: e }; });
+        var seen = new Set();
+        S.recent.forEach(function (p) {
+          for (var ri = 0; ri < S.index.length && results.length < 300; ri++) {
+            if (S.index[ri].path === p && !seen.has(p)) { results.push({ e: S.index[ri] }); seen.add(p); break; }
+          }
+        });
+        for (var ii = 0; ii < S.index.length && results.length < 300; ii++) {
+          if (!seen.has(S.index[ii].path)) results.push({ e: S.index[ii] });
+        }
       } else {
         for (var i = 0; i < S.index.length; i++) {
           var e = S.index[i];
@@ -1019,16 +1847,19 @@
     if (rows[S.qoCursor]) rows[S.qoCursor].scrollIntoView({ block: 'nearest' });
   }
 
-  function openQuickOpen() {
-    if (!S.root) { toast('Open a folder first.', 'error'); return; }
+  function openQuickOpen(mode) {
+    mode = mode || 'files';
+    if (mode === 'files' && !S.root) { toast('Open a folder first.', 'error'); return; }
     S.qoOpen = true;
+    S.qoMode = mode;
     S.qoCursor = 0;
     $('palette-overlay').hidden = false;
     var input = $('qo-input');
-    input.value = '';
+    input.value = mode === 'commands' ? '>' : '';
+    input.placeholder = mode === 'commands' ? 'Type a command…' : 'Search files by name…';
     input.focus();
     renderQuickList();
-    if (!S.index || S.indexRoot !== S.root) buildIndex();
+    if (mode === 'files' && (!S.index || S.indexRoot !== S.root)) buildIndex();
   }
   function closeQuickOpen() {
     S.qoOpen = false;
@@ -1038,12 +1869,34 @@
     closeQuickOpen();
     openFile(path, { reveal: true });
   }
+  function openGotoLine() {
+    var tab = activeTab();
+    if (!tab || tab.kind !== 'text') { toast('Open a text file first.'); return; }
+    closeQuickOpen();
+    var overlay = $('goto-overlay');
+    var input = $('goto-input');
+    var ta = $('code-editor');
+    var lc = ta && !ta.hidden ? lineColAt(ta.value, ta.selectionStart || 0) : { line: 1 };
+    input.value = String(lc.line);
+    overlay.hidden = false;
+    input.focus();
+    input.select();
+  }
+  function closeGotoLine() { $('goto-overlay').hidden = true; }
+  function submitGotoLine() {
+    var raw = $('goto-input').value.trim();
+    var m = /^(\d+)(?::(\d+))?$/.exec(raw);
+    if (!m) { toast('Enter a line number, for example 42 or 42:8', 'error'); return; }
+    closeGotoLine();
+    goToLine(Number(m[1]), m[2] ? Number(m[2]) : 1, true);
+  }
 
   /* --------------------------------------------------------- project search */
   function renderSearchResults(q, res) {
     var host = $('search-results');
     var meta = $('search-meta');
-    var matches = (res && res.matches) || [];
+    var include = $('search-include').value;
+    var matches = ((res && res.matches) || []).filter(function (m) { return matchesInclude(m.path, include); });
     if (!matches.length) {
       meta.textContent = 'No results for \u201C' + q + '\u201D';
       host.replaceChildren();
@@ -1060,7 +1913,9 @@
     groups.forEach(function (list, path) {
       var head = document.createElement('div');
       head.className = 'sr-file';
-      head.innerHTML = '<span class="fdot ' + PlainHighlight.langDot(PlainHighlight.detectLang(baseName(path))) + '"></span><span class="truncate">' + esc(baseName(path)) + '</span><span class="sr-count">' + list.length + '</span>';
+      var rel = relPath(path);
+      var dir = rel.slice(0, Math.max(0, rel.length - baseName(path).length)).replace(/[/\\]+$/, '');
+      head.innerHTML = '<span class="fdot ' + PlainHighlight.langDot(PlainHighlight.detectLang(baseName(path))) + '"></span><span class="sr-path truncate">' + esc(baseName(path)) + (dir ? '<span class="sr-dir">' + esc(dir) + '</span>' : '') + '</span><span class="sr-count">' + list.length + '</span>';
       head.title = path;
       frag.appendChild(head);
       list.forEach(function (m) {
@@ -1078,9 +1933,23 @@
         row.appendChild(ln);
         row.appendChild(text);
         row.addEventListener('click', function () {
-          openFile(m.path, { line: m.lineNumber, reveal: true });
+          openFile(m.path, { line: m.lineNumber, reveal: true, preview: false });
         });
         frag.appendChild(row);
+        var before = (m.contextBefore || []).slice(-1)[0];
+        var after = (m.contextAfter || [])[0];
+        if (before) {
+          var bc = document.createElement('span');
+          bc.className = 'sr-context';
+          bc.textContent = before;
+          frag.appendChild(bc);
+        }
+        if (after) {
+          var ac = document.createElement('span');
+          ac.className = 'sr-context';
+          ac.textContent = after;
+          frag.appendChild(ac);
+        }
       });
     });
     host.replaceChildren(frag);
@@ -1125,7 +1994,7 @@
     meta.textContent = 'Searching\u2026';
     var res;
     try {
-      res = await filesApi.search(q, { path: S.root, caseSensitive: $('search-case').checked, maxResults: 500 });
+      res = await filesApi.search(q, { path: S.root, caseSensitive: $('search-case').checked, maxResults: 500, contextLines: 1 });
     } catch (err) {
       if (token !== S.searchToken) return;
       meta.textContent = 'Search failed \u2014 ' + ((err && (err.message || err)) || 'unknown error');
@@ -1155,7 +2024,11 @@
     if (!tab || tab.kind !== 'text') return;
     S.wrap = !S.wrap;
     $('code-lines').classList.toggle('wrap', S.wrap);
+    var ta = $('code-editor');
+    ta.classList.toggle('wrap', S.wrap);
+    ta.setAttribute('wrap', S.wrap ? 'soft' : 'off');
     renderSideChrome();
+    syncEditorMetrics();
     scheduleSave();
   }
 
@@ -1176,35 +2049,192 @@
     scheduleSave();
   }
 
+  function autoPairKeydown(e) {
+    var ta = $('code-editor');
+    if (!ta || ta.readOnly || e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return false;
+    var pairs = { '(': ')', '[': ']', '{': '}', '"': '"', "'": "'", '`': '`' };
+    var closers = { ')': 1, ']': 1, '}': 1 };
+    var value = ta.value;
+    var start = ta.selectionStart, end = ta.selectionEnd;
+    var key = e.key;
+    if (pairs[key]) {
+      if (start !== end) {
+        e.preventDefault();
+        var selected = value.slice(start, end);
+        ta.setRangeText(key + selected + pairs[key], start, end, 'end');
+        ta.setSelectionRange(start + 1, end + 1);
+        onEditorInput();
+        return true;
+      }
+      var next = value.charAt(end);
+      if (next === key && (key === '"' || key === "'" || key === '`')) {
+        e.preventDefault();
+        ta.setSelectionRange(end + 1, end + 1);
+        return true;
+      }
+      if ((key === '"' || key === "'" || key === '`') && /[A-Za-z0-9_]/.test(value.charAt(start - 1))) return false;
+      if ((key === '(' || key === '[' || key === '{') && /[A-Za-z0-9_]/.test(next)) return false;
+      e.preventDefault();
+      ta.setRangeText(key + pairs[key], start, end, 'end');
+      ta.setSelectionRange(start + 1, start + 1);
+      onEditorInput();
+      return true;
+    }
+    if (closers[key] && value.charAt(start) === key) {
+      e.preventDefault();
+      ta.setSelectionRange(start + 1, start + 1);
+      return true;
+    }
+    if (key === 'Backspace' && start === end && start > 0) {
+      var prev = value.charAt(start - 1);
+      if (pairs[prev] && pairs[prev] === value.charAt(start)) {
+        e.preventDefault();
+        ta.setRangeText('', start - 1, start + 1, 'end');
+        onEditorInput();
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function indentSelection(outdent) {
+    var ta = $('code-editor');
+    if (!ta || ta.readOnly) return;
+    var value = ta.value;
+    var start = ta.selectionStart, end = ta.selectionEnd;
+    if (start === end && !outdent) {
+      ta.setRangeText('    ', start, end, 'end');
+      onEditorInput();
+      return;
+    }
+    var lineStart = value.lastIndexOf('\n', Math.max(0, start - 1)) + 1;
+    var lineEnd = value.indexOf('\n', end);
+    if (lineEnd < 0) lineEnd = value.length;
+    var block = value.slice(lineStart, lineEnd);
+    var lines = block.split('\n');
+    var changes = [];
+    var next = lines.map(function (line) {
+      if (!outdent) { changes.push(4); return '    ' + line; }
+      if (line.indexOf('    ') === 0) { changes.push(-4); return line.slice(4); }
+      if (line.charAt(0) === '\t') { changes.push(-1); return line.slice(1); }
+      var m = /^ {1,3}/.exec(line);
+      if (m) { changes.push(-m[0].length); return line.slice(m[0].length); }
+      changes.push(0);
+      return line;
+    });
+    ta.setRangeText(next.join('\n'), lineStart, lineEnd, 'select');
+    if (start === end) {
+      var delta = changes[0] || 0;
+      var pos = Math.max(lineStart, start + delta);
+      ta.setSelectionRange(pos, pos);
+    }
+    onEditorInput();
+  }
+
+  function insertAutoNewline() {
+    var ta = $('code-editor');
+    if (!ta || ta.readOnly) return;
+    var value = ta.value;
+    var start = ta.selectionStart, end = ta.selectionEnd;
+    var lineStart = value.lastIndexOf('\n', Math.max(0, start - 1)) + 1;
+    var before = value.slice(lineStart, start);
+    var indent = ( /^([\t ]*)/.exec(before) || ['', ''] )[1];
+    var trimmed = before.replace(/\s+$/, '');
+    var opens = /[\[{()]$/.test(trimmed);
+    var extra = opens ? '    ' : '';
+    var insert = '\n' + indent + extra;
+    var closes = /^[\t ]*[\])}]/.test(value.slice(end));
+    if (opens && closes) {
+      ta.setRangeText(insert + '\n' + indent, start, end, 'end');
+      var caret = start + insert.length;
+      ta.setSelectionRange(caret, caret);
+    } else {
+      ta.setRangeText(insert, start, end, 'end');
+    }
+    onEditorInput();
+  }
+
+  function toggleLineComment() {
+    var tab = activeTab();
+    var ta = $('code-editor');
+    if (!tab || !ta || ta.readOnly || !canEdit(tab)) return;
+    var lang = tab.langKey || 'text';
+    var slash = new Set(['javascript', 'typescript', 'java', 'c', 'csharp', 'rust', 'go', 'swift', 'dart', 'php']);
+    var hash = new Set(['python', 'ruby', 'shell', 'yaml', 'toml']);
+    var dash = new Set(['sql', 'lua']);
+    var prefix = slash.has(lang) ? '//' : hash.has(lang) ? '#' : dash.has(lang) ? '--' : null;
+    if (!prefix) { toast('Line comments are not configured for ' + PlainHighlight.langLabel(lang)); return; }
+    var value = ta.value;
+    var start = ta.selectionStart, end = ta.selectionEnd;
+    var lineStart = value.lastIndexOf('\n', Math.max(0, start - 1)) + 1;
+    var lineEnd = value.indexOf('\n', end);
+    if (lineEnd < 0) lineEnd = value.length;
+    var lines = value.slice(lineStart, lineEnd).split('\n');
+    var nonEmpty = lines.filter(function (l) { return l.trim().length; });
+    var allCommented = nonEmpty.length > 0 && nonEmpty.every(function (l) {
+      var t = l.replace(/^[\t ]+/, '');
+      return t === prefix || t.indexOf(prefix + ' ') === 0;
+    });
+    var next = lines.map(function (line) {
+      if (!line.trim()) return line;
+      var indent = (/^[\t ]*/.exec(line) || [''])[0];
+      var rest = line.slice(indent.length);
+      if (allCommented) return indent + rest.replace(new RegExp('^' + prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ' ?'), '');
+      return indent + prefix + ' ' + rest;
+    });
+    ta.setRangeText(next.join('\n'), lineStart, lineEnd, 'select');
+    onEditorInput();
+  }
+
   function onKeydown(e) {
     var meta = e.metaKey || e.ctrlKey;
     var key = (e.key || '').toLowerCase();
-    if (meta && e.shiftKey && key === 'f') { e.preventDefault(); setView('search'); var si = $('search-input'); si.focus(); si.select(); return; }
-    if (meta && e.shiftKey && key === 'e') { e.preventDefault(); setView('explorer'); return; }
-    if (meta && !e.shiftKey && key === 'p') { e.preventDefault(); openQuickOpen(); return; }
-    if (meta && !e.shiftKey && key === 'f') { e.preventDefault(); openFind(); return; }
-    if (meta && !e.shiftKey && key === 'b') { e.preventDefault(); toggleSidebar(); return; }
-    if (e.altKey && !meta && !e.ctrlKey && e.code === 'KeyZ') { e.preventDefault(); toggleWrap(); return; }
     if (e.key === 'Escape') {
+      if (!document.querySelector('#context-menu').hidden) { hideContextMenu(); return; }
+      if (!$('confirm-overlay').hidden) { finishDialog('cancel'); return; }
+      if (!$('goto-overlay').hidden) { closeGotoLine(); return; }
       if (!$('palette-overlay').hidden) { closeQuickOpen(); return; }
       if (!$('find-widget').hidden) { closeFind(); return; }
     }
+    if (key === 'f1' || (meta && e.shiftKey && key === 'p')) { e.preventDefault(); openQuickOpen('commands'); return; }
+    if (meta && e.shiftKey && key === 'f') { e.preventDefault(); setView('search'); var si = $('search-input'); si.focus(); si.select(); return; }
+    if (meta && e.shiftKey && key === 'e') { e.preventDefault(); setView('explorer'); return; }
+    if (meta && e.shiftKey && key === 's') { e.preventDefault(); saveActive(true); return; }
+    if (meta && e.altKey && key === 's') { e.preventDefault(); saveAllTabs(); return; }
+    if (meta && !e.shiftKey && key === 's') { e.preventDefault(); saveActive(false); return; }
+    if (meta && !e.shiftKey && key === 'n') { e.preventDefault(); createNewFile(); return; }
+    if (meta && !e.shiftKey && key === 'o') { e.preventDefault(); openFileDialog(); return; }
+    if (meta && !e.shiftKey && key === 'w') { e.preventDefault(); var at = activeTab(); if (at) closeTab(at.path); return; }
+    if (meta && e.shiftKey && key === 't') { e.preventDefault(); reopenClosedTab(); return; }
+    if (meta && !e.shiftKey && key === 'p') { e.preventDefault(); openQuickOpen('files'); return; }
+    if (meta && !e.shiftKey && key === 'g') { e.preventDefault(); openGotoLine(); return; }
+    if (meta && !e.shiftKey && key === 'f') { e.preventDefault(); openFind(false); return; }
+    if (meta && !e.shiftKey && key === 'h') { e.preventDefault(); openFind(true); return; }
+    if (meta && !e.shiftKey && key === 'b') { e.preventDefault(); toggleSidebar(); return; }
+    if (meta && key === '/') { e.preventDefault(); toggleLineComment(); return; }
+    if (meta && e.key === 'Tab') { e.preventDefault(); cycleTab(e.shiftKey ? -1 : 1); return; }
+    if (e.altKey && !meta && !e.ctrlKey && e.code === 'KeyZ') { e.preventDefault(); toggleWrap(); return; }
   }
 
   /* ------------------------------------------------------------------- wire */
   function wire() {
     $('btn-open-folder').addEventListener('click', openFolder);
     $('welcome-open').addEventListener('click', openFolder);
+    $('welcome-new-file').addEventListener('click', createNewFile);
     $('side-open-folder').addEventListener('click', openFolder);
     $('ab-open').addEventListener('click', openFolder);
+    $('ab-command').addEventListener('click', function () { openQuickOpen('commands'); });
+    $('btn-command-center').addEventListener('click', function () { openQuickOpen('files'); });
 
     $('ab-explorer').addEventListener('click', function () { setView('explorer'); });
     $('ab-search').addEventListener('click', function () { setView('search'); });
 
+    $('explorer-new-file').addEventListener('click', createNewFile);
     $('explorer-refresh').addEventListener('click', function () { refreshTree(true); });
     $('explorer-collapse').addEventListener('click', collapseAll);
     $('explorer-noise').addEventListener('click', toggleNoise);
 
+    $('btn-save').addEventListener('click', function () { saveActive(false); });
     $('btn-wrap').addEventListener('click', toggleWrap);
     $('btn-copy-path').addEventListener('click', function () {
       var t = activeTab();
@@ -1223,6 +2253,77 @@
       if (row.dataset.dir) toggleDir(path);
       else openFile(path, { size: Number(row.dataset.size) || null });
     });
+    $('tree').addEventListener('dblclick', function (e) {
+      var row = e.target.closest ? e.target.closest('.tree-row') : null;
+      if (!row || row.dataset.dir) return;
+      var path = row.dataset.path;
+      if (path) openFile(path, { preview: false, size: Number(row.dataset.size) || null });
+    });
+    $('tree').addEventListener('contextmenu', function (e) {
+      var row = e.target.closest ? e.target.closest('.tree-row') : null;
+      if (!row) return;
+      e.preventDefault();
+      e.stopPropagation();
+      var path = row.dataset.path;
+      showContextMenu(e.clientX, e.clientY, [
+        { label: row.dataset.dir ? 'Open Folder in Explorer' : 'Open', run: function () { if (row.dataset.dir) toggleDir(path); else openFile(path, { preview: false }); } },
+        { label: 'Copy Path', run: function () { copyText(path, 'Path copied'); } },
+        { label: 'Copy Relative Path', run: function () { copyText(relPath(path), 'Relative path copied'); } },
+        { label: 'Reveal Active File', disabled: !S.active, run: function () { if (S.active) revealInExplorer(S.active); } }
+      ]);
+    });
+
+    $('tree').addEventListener('keydown', function (e) {
+      var rows = Array.prototype.slice.call($('tree').querySelectorAll('.tree-row'));
+      if (!rows.length) return;
+      var idx = rows.indexOf(document.activeElement);
+      if (idx < 0) idx = rows.indexOf($('tree').querySelector('.tree-row.is-active'));
+      if (e.key === 'ArrowDown') { e.preventDefault(); rows[Math.min(rows.length - 1, idx + 1)].focus(); }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); rows[Math.max(0, idx - 1)].focus(); }
+      else if (e.key === 'Home') { e.preventDefault(); rows[0].focus(); }
+      else if (e.key === 'End') { e.preventDefault(); rows[rows.length - 1].focus(); }
+      else if (e.key === 'ArrowRight' && idx >= 0) {
+        e.preventDefault();
+        var r = rows[idx], p = r.dataset.path;
+        if (r.dataset.dir && !S.expanded.has(p)) toggleDir(p);
+        else if (r.dataset.dir && rows[idx + 1]) rows[idx + 1].focus();
+      } else if (e.key === 'ArrowLeft' && idx >= 0) {
+        e.preventDefault();
+        var row = rows[idx], path = row.dataset.path;
+        if (row.dataset.dir && S.expanded.has(path)) toggleDir(path);
+        else {
+          var depth = Number(row.style.getPropertyValue('--depth')) || 0;
+          for (var j = idx - 1; j >= 0; j--) {
+            if ((Number(rows[j].style.getPropertyValue('--depth')) || 0) < depth) { rows[j].focus(); break; }
+          }
+        }
+      } else if (e.key === 'Enter' && idx >= 0) {
+        e.preventDefault();
+        var el = rows[idx];
+        if (el.dataset.dir) toggleDir(el.dataset.path);
+        else openFile(el.dataset.path, { preview: false, size: Number(el.dataset.size) || null });
+      }
+    });
+
+    var editor = $('code-editor');
+    editor.addEventListener('input', onEditorInput);
+    editor.addEventListener('compositionstart', function () { $('code-scroll').classList.add('is-composing'); });
+    editor.addEventListener('compositionend', function () { $('code-scroll').classList.remove('is-composing'); });
+    editor.addEventListener('keyup', updateCursorUI);
+    editor.addEventListener('click', updateCursorUI);
+    editor.addEventListener('select', updateCursorUI);
+    editor.addEventListener('focus', updateCursorUI);
+    editor.addEventListener('keydown', function (e) {
+      if (e.isComposing) return;
+      if (autoPairKeydown(e)) return;
+      if (e.key === 'Tab') { e.preventDefault(); indentSelection(e.shiftKey); return; }
+      if (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) { e.preventDefault(); insertAutoNewline(); return; }
+    });
+    $('code-scroll').addEventListener('scroll', function () {
+      var t = activeTab();
+      if (t && t.kind === 'text') { t.scrollTop = this.scrollTop; t.scrollLeft = this.scrollLeft; }
+    });
+    window.addEventListener('resize', debounce(syncEditorMetrics, 80));
 
     $('code-lines').addEventListener('click', function (e) {
       var cl = e.target.closest ? e.target.closest('.cl') : null;
@@ -1236,6 +2337,7 @@
     document.addEventListener('selectionchange', debounce(updateSelectionStatus, 150));
 
     $('search-input').addEventListener('input', debounce(runProjectSearch, 280));
+    $('search-include').addEventListener('input', debounce(runProjectSearch, 280));
     $('search-case').addEventListener('change', function () { runProjectSearch(); });
 
     $('find-input').addEventListener('input', debounce(runFind, 140));
@@ -1247,19 +2349,56 @@
     $('find-prev').addEventListener('click', function () { stepFind(-1); });
     $('find-next').addEventListener('click', function () { stepFind(1); });
     $('find-close').addEventListener('click', closeFind);
+    $('find-replace-toggle').addEventListener('click', toggleReplace);
+    $('replace-one').addEventListener('click', replaceCurrent);
+    $('replace-all').addEventListener('click', replaceAll);
+    $('replace-input').addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') { e.preventDefault(); replaceCurrent(); }
+      else if (e.key === 'Escape') { e.preventDefault(); closeFind(); }
+    });
 
-    $('qo-input').addEventListener('input', debounce(function () { S.qoCursor = 0; renderQuickList(); }, 40));
+    $('qo-input').addEventListener('input', function () {
+      var wantsCommands = $('qo-input').value.charAt(0) === '>';
+      var nextMode = wantsCommands ? 'commands' : 'files';
+      if (nextMode !== S.qoMode) {
+        S.qoMode = nextMode;
+        $('qo-input').placeholder = nextMode === 'commands' ? 'Type a command…' : 'Search files by name…';
+      }
+      S.qoCursor = 0;
+      clearTimeout(S.qoInputTimer);
+      S.qoInputTimer = setTimeout(renderQuickList, 40);
+    });
     $('qo-input').addEventListener('keydown', function (e) {
       if (e.key === 'ArrowDown') { e.preventDefault(); moveQo(1); }
       else if (e.key === 'ArrowUp') { e.preventDefault(); moveQo(-1); }
       else if (e.key === 'Enter') {
         e.preventDefault();
         var r = S.qoResults[S.qoCursor];
-        if (r) openQuickPath(r.path);
+        if (!r) return;
+        if (S.qoMode === 'commands') runQuickCommand(r);
+        else openQuickPath(r.path);
       } else if (e.key === 'Escape') { e.preventDefault(); closeQuickOpen(); }
     });
     $('palette-overlay').addEventListener('mousedown', function (e) {
       if (e.target === $('palette-overlay')) closeQuickOpen();
+    });
+    $('goto-input').addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') { e.preventDefault(); submitGotoLine(); }
+      else if (e.key === 'Escape') { e.preventDefault(); closeGotoLine(); }
+    });
+    $('goto-overlay').addEventListener('mousedown', function (e) {
+      if (e.target === $('goto-overlay')) closeGotoLine();
+    });
+    $('confirm-save').addEventListener('click', function () { finishDialog('save'); });
+    $('confirm-discard').addEventListener('click', function () { finishDialog('discard'); });
+    $('confirm-cancel').addEventListener('click', function () { finishDialog('cancel'); });
+    $('confirm-x').addEventListener('click', function () { finishDialog('cancel'); });
+    $('confirm-overlay').addEventListener('mousedown', function (e) {
+      if (e.target === $('confirm-overlay')) finishDialog('cancel');
+    });
+    document.addEventListener('click', function (e) {
+      var menu = $('context-menu');
+      if (!menu.hidden && !(e.target.closest && e.target.closest('#context-menu'))) hideContextMenu();
     });
 
     var gutter = $('side-gutter');
@@ -1284,6 +2423,8 @@
     });
 
     document.addEventListener('keydown', onKeydown);
+    window.addEventListener('pagehide', saveState);
+    document.addEventListener('visibilitychange', function () { if (document.hidden) saveState(); });
 
     window.addEventListener('error', function (e) {
       toast('Unexpected error: ' + ((e && e.message) || 'unknown'), 'error');
@@ -1310,6 +2451,7 @@
     if (bridge && bridge.platform && typeof bridge.platform.info === 'function') {
       try {
         var info = await bridge.platform.info();
+        S.isMac = !info || info.os === 'macos';
         if (info && info.os && info.os !== 'macos') renderWelcomeKeys(false);
       } catch (e) { /* keep the mac labels */ }
     }
@@ -1329,8 +2471,25 @@
       S.view = saved.view === 'search' ? 'search' : 'explorer';
       S.sidebarW = clamp(Number(saved.sidebarWidth) || 260, 170, 620);
       S.sidebarHidden = !!saved.sidebarHidden;
+      S.fontSize = clamp(Number(saved.fontSize) || 12.5, 9, 24);
+      if (Array.isArray(saved.recent)) S.recent = saved.recent.filter(function (p) { return typeof p === 'string'; }).slice(0, 30);
+      if (Array.isArray(saved.recentRoots)) S.recentRoots = saved.recentRoots.filter(function (p) { return typeof p === 'string'; }).slice(0, 8);
       if (Array.isArray(saved.expanded)) S.expanded = new Set(saved.expanded.filter(function (p) { return typeof p === 'string'; }));
-      if (Array.isArray(saved.tabs)) S.tabs = saved.tabs.filter(function (p) { return typeof p === 'string'; }).map(function (p) { return mkTab(p); });
+      if (Array.isArray(saved.tabs)) {
+        S.tabs = saved.tabs.map(function (item) {
+          var path = typeof item === 'string' ? item : (item && item.path);
+          if (typeof path !== 'string') return null;
+          var tab = mkTab(path);
+          if (item && typeof item === 'object') {
+            tab.pinned = !!item.pinned;
+            tab.preview = item.preview !== false;
+            tab.cursorStart = Number(item.cursorStart) || 0;
+            tab.cursorEnd = Number(item.cursorEnd) || 0;
+          }
+          if (saved.drafts && typeof saved.drafts[path] === 'string') tab._draft = saved.drafts[path];
+          return tab;
+        }).filter(Boolean);
+      }
       if (typeof saved.active === 'string' && getTab(saved.active)) S.active = saved.active;
       else S.active = S.tabs.length ? S.tabs[0].path : null;
     }
