@@ -1,7 +1,7 @@
 {
   "id": "com.tjmccarty.plain-ide",
   "name": "Plain IDE",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "A fast, VS Code-style project editor: open a folder, explore the file tree, edit and save code with syntax highlighting, search the project, and fly through files with quick open and a command palette.",
   "icon": "icon.svg",
   "entry": "index.html",
